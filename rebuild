@@ -1,0 +1,39 @@
+#!/bin/bash
+# Rebuilds the copy of Omarchy's indicators widget that shows nothing on
+# hover, from the packaged widget, so the copy follows every Omarchy update.
+# Run by the post-update hook; safe to run by hand at any time.
+set -euo pipefail
+
+SRC="${OMARCHY_PATH:-/usr/share/omarchy}/shell/plugins/bar"
+DEST="$HOME/.config/omarchy/plugins"
+ID="${USER:-$(id -un)}.indicators"
+here="$(dirname "$(readlink -f "$0")")"
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
+fail() {
+  local msg="Omarchy changed the indicators widget. The old copy is still in use; the rebuild script needs an update."
+  echo "indicators-no-hover: $1" >&2
+  omarchy-notification-send "Indicators without hover: rebuild failed" "$msg" 2>/dev/null || notify-send "Indicators without hover: rebuild failed" "$msg" || true
+  exit 1
+}
+
+cp "$SRC/widgets/Indicators.qml" "$stage/Indicators.qml" || fail "Indicators.qml is gone"
+cp -r "$SRC/indicators" "$stage/indicators" || fail "the indicators folder is gone"
+cp "$SRC/../services/remote-session/RemoteSessionModel.js" "$stage/RemoteSessionModel.js" || fail "RemoteSessionModel.js is gone"
+cp "$here/LocalStates.qml" "$stage/LocalStates.qml"
+out=$(python3 "$here/patch.py" "$stage" 2>&1) || fail "$out"
+if grep -rqE '^import +"\.\./' "$stage"; then fail "a file imports a neighbour that the copy does not have"; fi
+
+jq --arg id "$ID" '
+  .id = $id | .name = "My " + .name | .barWidget.displayName = .name |
+  (.barWidget.schema[]? | select(.key == "alwaysShow") | .description) = "Show the indicators that are off too, dimmed." |
+  .omarchy = ((.omarchy // {}) + {clonedFrom: "omarchy.indicators"}) | del(.omarchy.clonePaths)
+' "$SRC/widgets/Indicators.manifest.json" >"$stage/manifest.json" || fail "the manifest could not be read"
+
+mkdir -p "$DEST/$ID"
+if [[ -n $(rsync -rc --delete --itemize-changes "$stage/" "$DEST/$ID/") ]]; then
+  echo "rebuilt $ID"
+  omarchy-shell -q shell rescanPlugins || true
+fi
